@@ -9,7 +9,6 @@ use super::{
 mod clipboard;
 mod commands;
 pub(crate) use commands::{refusal_status, translated_refusal};
-#[cfg(not(target_arch = "wasm32"))]
 mod control;
 pub(crate) mod doc_queries;
 mod files;
@@ -98,7 +97,6 @@ impl PhotocraftApp {
             move_pick: None,
             caps_lock: false,
             opacity_keys: craft::behavior::DigitKeys::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             control: None,
             live_adjust: None,
             #[cfg(test)]
@@ -155,7 +153,6 @@ impl PhotocraftApp {
             adjust_preview: None,
             live_adjust_preview: None,
             levels_clipping: None,
-            #[cfg(not(target_arch = "wasm32"))]
             input_queued_for: None,
             automation_input: false,
             programmatic_playback: false,
@@ -300,7 +297,6 @@ impl eframe::App for PhotocraftApp {
         // The window placements the frames write on a thread of their own, and the last one the write interval held
         // back, reach the file before the process ends (#20682).
         craft::ui::runtime::windows::finish_placement_writes(&self.ctx);
-        #[cfg(not(target_arch = "wasm32"))]
         self.close_control();
         if let Some(at_exit) = self.services.at_exit.take() {
             at_exit();
@@ -338,7 +334,6 @@ impl eframe::App for PhotocraftApp {
         // Arrows on Layers panel rows a click focused move the layers, as on the canvas.
         crate::panels::layers_arrows_to_tool(self, ctx, raw_input);
         shortcuts::clipboard_keys(ctx, ctx.text_edit_focused() || self.ui.text_edit.is_some(), raw_input);
-        #[cfg(not(target_arch = "wasm32"))]
         self.withdraw_stale_input(ctx);
         // A pen held still is no touch screen's press-and-hold right click (stylus.rs).
         let pen_down = self.stylus.pen_contacts.observe(&raw_input.events);

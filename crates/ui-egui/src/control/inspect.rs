@@ -15,6 +15,13 @@ fn entry_json(entry: &Entry<String>) -> Value {
 
 /// The agent link for `ui.inspect`: its status (`port`, `launchFlags`, `error`), the suite's
 /// `AI-MCP` flag (`mcpFlag`) and the ArtCraft Launcher's switch (`launcher`).
+#[cfg(target_arch = "wasm32")]
+fn agent_link_json(_app: &PhotocraftApp) -> Value {
+    // The web build has no agent link: the page reaches the control channel through `window.photocraft`.
+    Value::Null
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn agent_link_json(app: &PhotocraftApp) -> Value {
     let status = app.services.agent_link.as_ref().map(|link| link.status().clone()).unwrap_or_default();
     let switch = app.services.agent_switch.as_ref();

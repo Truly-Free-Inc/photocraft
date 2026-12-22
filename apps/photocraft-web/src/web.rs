@@ -16,7 +16,7 @@ use wasm_bindgen::JsCast as _;
 
 use crate::preset_bridge::{ActionRecovery, SaveWarning};
 
-type Inbox = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+pub(crate) type Inbox = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 type PlaceInbox = photocraft_ui_egui::PlaceInbox;
 
 /// Everything File › Open reads: PhotoCraft, Photoshop, OpenRaster, Krita and Affinity documents, flat images, and
@@ -60,6 +60,16 @@ pub fn start() {
             log::error!("missing <canvas id=\"{CANVAS_ID}\">");
             return;
         };
+        // The host page (if any) and `window.photocraft` are wired before the app exists: a file or
+        // a request that arrives early waits in the inbox or the control queue.
+        let wake = crate::page_api::Wake::default();
+        let inbox: Inbox = Arc::default();
+        let host = crate::host::Bridge::connect(&canvas, inbox.clone(), wake.clone());
+        let (control_tx, control_rx) = std::sync::mpsc::channel();
+        if let Err(e) = crate::page_api::install(control_tx, wake.clone()) {
+            log::error!("photocraft-web: couldn't install window.photocraft: {e:?}");
+        }
+        let app_host = host.clone();
         let q = query();
         let force_cpu = q.contains("cpu");
         // `?free-mb=N`: the memory gates and the low-memory warning see only N MiB (diagnostics).
@@ -96,7 +106,7 @@ pub fn start() {
                 options,
                 Box::new(move |cc| {
                     PhotocraftApp::setup_context(&cc.egui_ctx, AppTheme::pro());
-                    let inbox: Inbox = Arc::default();
+                    *wake.borrow_mut() = Some(cc.egui_ctx.clone());
                     let place_inbox: PlaceInbox = Arc::default();
                     let served: Served = Arc::default();
                     load_font_manifest(served.clone(), cc.egui_ctx.clone());
@@ -104,10 +114,10 @@ pub fn start() {
                     let actions_revision = session.actions().list.revision();
                     preset_warnings.extend(warnings);
                     let drag = listen_drag(&pen_target);
-                    let mut services = services(inbox.clone(), place_inbox.clone(), drag_pos_service(pen_target.clone(), drag));
+                    let mut services = services(inbox.clone(), place_inbox.clone(), drag_pos_service(pen_target.clone(), drag), app_host.clone());
                     let mut initial = Some(load_initial_preferences(&presets, database.is_some() && !session.actions().list.actions().is_empty()));
                     services.load_prefs = Some(Box::new(move || initial.take().unwrap_or_else(stored_preferences)));
-                    let mut app = PhotocraftApp::with_context(cc.egui_ctx.clone(), session, services);
+                    let mut app = PhotocraftApp::with_context(cc.egui_ctx.clone(), session, services).with_control(control_rx);
                     if !preset_warnings.is_empty() {
                         photocraft_ui_egui::notices::post(
                             &mut app,
@@ -138,14 +148,21 @@ pub fn start() {
                         ui_language: "",
                         actions_revision,
                         prefs_revision: None,
+                        host: app_host,
                     }))
                 }),
             )
             .await;
         if let Some(el) = document.get_element_by_id("photocraft_loading") {
-            match result {
+            match &result {
                 Ok(()) => el.remove(),
                 Err(e) => el.set_inner_html(&format!("<p>PhotoCraft failed to start: {e:?}</p><p>A browser with WebGPU or WebGL2 is required.</p>")),
+            }
+        }
+        if let Some(host) = &host {
+            match &result {
+                Ok(()) => host.post_ready(),
+                Err(e) => host.post_failed(&format!("PhotoCraft failed to start: {e:?}")),
             }
         }
     });
@@ -383,6 +400,8 @@ struct WebShell {
     prefs_revision: Option<u64>,
     /// The interface language whose served script font was last asked for.
     ui_language: &'static str,
+    /// The page hosting the app, told when unsaved changes appear or go away.
+    host: Option<crate::host::Bridge>,
 }
 
 impl WebShell {
@@ -507,6 +526,9 @@ impl eframe::App for WebShell {
         self.serve_fonts(ctx);
         self.app.logic_frame(ctx, frame);
         self.save_presets(ctx);
+        if let Some(host) = &self.host {
+            host.post_dirty(self.app.has_unsaved_work());
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -557,7 +579,8 @@ impl eframe::App for WebShell {
     }
 }
 
-fn services(inbox: Inbox, place_inbox: PlaceInbox, cursor_pos: photocraft_ui_egui::CursorPosFn) -> Services {
+fn services(inbox: Inbox, place_inbox: PlaceInbox, cursor_pos: photocraft_ui_egui::CursorPosFn, host: Option<crate::host::Bridge>) -> Services {
+    let (dialog_host, write_host) = (host.clone(), host.clone());
     Services {
         import: Some(Box::new(|name: &str, bytes: &[u8], opts: &photocraft_io::ImportOptions| {
             photocraft_io::import_with_options(name, bytes, opts).map(|r| (r.document, r.warnings)).map_err(|e| e.to_string())
@@ -565,7 +588,7 @@ fn services(inbox: Inbox, place_inbox: PlaceInbox, cursor_pos: photocraft_ui_egu
         export: Some(Box::new(|doc: &Document, path: &str, settings: &photocraft_ui_egui::ExportSettings| {
             photocraft_io::export(doc, path, &settings.io_options()).map(|r| (r.bytes, r.warnings)).map_err(|e| e.to_string())
         })),
-        file_dialog: Some(Box::new(|request, _parent, reply| match request {
+        file_dialog: Some(Box::new(move |request, _parent, reply| match request {
             // The browser's file picker hands over the files' contents, not paths. File › Open
             // asks for several files (`multiple`), each opened in its own tab.
             FileDialogRequest::Open { multiple, extensions, .. } => wasm_bindgen_futures::spawn_local(async move {
@@ -597,13 +620,21 @@ fn services(inbox: Inbox, place_inbox: PlaceInbox, cursor_pos: photocraft_ui_egu
             FileDialogRequest::Folder { .. } => reply.send(None),
             // No save dialog on the web: the suggested name becomes the download name.
             FileDialogRequest::Save { suggested } => {
+                if let Some(host) = &dialog_host {
+                    host.note_save_dialog();
+                }
                 let name = std::path::Path::new(&suggested).file_name().map_or_else(|| suggested.clone(), |n| n.to_string_lossy().to_string());
                 reply.send(Some(FileDialogAnswer::SaveTo(name)));
             }
         })),
-        write: Some(Box::new(|path: &str, bytes: &[u8]| download(path, bytes))),
-        // A download may be cancelled and never reports back: it doesn't save the document.
-        write_unconfirmed: true,
+        // A hosting page takes the bytes instead of a download.
+        write: Some(Box::new(move |path: &str, bytes: &[u8]| match &write_host {
+            Some(host) => host.save(path, bytes),
+            None => download(path, bytes),
+        })),
+        // A download may be cancelled and never reports back: it doesn't save the document. A
+        // save posted to a hosting page is done (it sends no `id` to confirm).
+        write_unconfirmed: host.is_none(),
         inbox: Some(inbox),
         place_inbox: Some(place_inbox),
         cursor_pos: Some(cursor_pos),

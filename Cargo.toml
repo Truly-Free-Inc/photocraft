@@ -17,6 +17,10 @@ craft-font-catalog = { git = "https://github.com/storytold/craft-libs", rev = "5
 craft-font-manager = { git = "https://github.com/storytold/craft-libs", rev = "5645472602bd6021c93542c3706c83d58ee1795d", default-features = false }
 craft-tracked = { git = "https://github.com/storytold/craft-libs", rev = "5645472602bd6021c93542c3706c83d58ee1795d" }
 craft-ui-macros = { git = "https://github.com/storytold/craft-libs", rev = "5645472602bd6021c93542c3706c83d58ee1795d" }
+# The web build's host messages (files in, saves out, unsaved changes) and its page command API
+# (window.photocraft over the control channel), the contract every Craft web build speaks.
+craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "5645472602bd6021c93542c3706c83d58ee1795d" }
+craft-web-host = { git = "https://github.com/storytold/craft-libs", rev = "5645472602bd6021c93542c3706c83d58ee1795d" }
 # internal
 photocraft-geom = { path = "crates/geom" }
 photocraft-color = { path = "crates/color" }

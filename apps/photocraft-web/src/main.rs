@@ -5,7 +5,10 @@
 //! from this directory; see `docs/development.md` ("Web build").
 //!
 //! Differences from the desktop app:
-//! - no TCP control server (browsers can't listen on sockets);
+//! - no TCP control server (browsers can't listen on sockets): the page reaches the same control
+//!   methods through `window.photocraft` (`page_api`);
+//! - a page that hosts the app (`?host=parent`, or `data-host="page"` on the canvas) opens files in
+//!   it and receives its saves and unsaved-changes state instead of downloads (`host`);
 //! - file pickers return browser file contents asynchronously through `Services::file_dialog`;
 //!   this includes File → Open and commands such as Place Embedded;
 //! - saving/exporting triggers a browser download;
@@ -26,6 +29,12 @@ mod preset_bridge;
 
 #[cfg(target_arch = "wasm32")]
 mod indexed_presets;
+
+#[cfg(target_arch = "wasm32")]
+mod host;
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod page_api;
 
 #[cfg(target_arch = "wasm32")]
 mod web;
