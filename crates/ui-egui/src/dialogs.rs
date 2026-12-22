@@ -750,6 +750,7 @@ pub fn run(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     palette::show(app, ui);
     crate::filter_dialog::reconcile_match_color(app);
     adjust_dialog::feed_gradient_map_reset(app);
+    adjust_dialog::feed_levels_depth(app);
     filter_preview_ui::feed(app, ui.ctx());
     crate::prefs_ui::feed(app);
     raw_options_ui::poll(app);
@@ -1015,6 +1016,8 @@ pub mod blur_pins;
 pub mod brush_preset_dialog;
 #[cfg(test)]
 mod brush_preset_dialog_defaults_tests;
+#[cfg(test)]
+mod brush_preset_dialog_tip_name_tests;
 pub mod caf_ui;
 #[cfg(test)]
 mod calculations_layout_tests;
