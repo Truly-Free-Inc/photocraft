@@ -18,6 +18,9 @@ const DIALOG_RANGES: &[(&str, &str)] = &[
     ("image.adjustments.selectiveColor", "magenta"),
     ("image.adjustments.selectiveColor", "yellow"),
     ("image.adjustments.selectiveColor", "black"),
+    // Script Levels input points past the dialog's range clamp, or cross into a threshold (#25750).
+    ("image.adjustments.levels", "inBlack"),
+    ("image.adjustments.levels", "inWhite"),
 ];
 
 /// The commands whose values are checked against their schema: the pixel filters (the gallery
@@ -85,6 +88,9 @@ pub(crate) fn validate_params(id: &str, params: &Value) -> Result<()> {
         if !valid {
             let got = if value.is_array() || value.is_object() { String::new() } else { format!(", not {value}") };
             return Err(bad(format!("`{key}` must be {expected}{got}")));
+        }
+        if id == crate::lens_cmds::RAW {
+            crate::adjust_params::check_raw_develop_parts(id, key, value)?;
         }
     }
     Ok(())

@@ -13,26 +13,29 @@
 use photocraft_engine::presets::PresetsExt;
 use std::sync::Arc;
 
-use craft::behavior::{EditEvent, EditEvents, IconId, Mixed};
+use craft::behavior::{EditEvent, EditEvents, IconId, Mixed, NumberCodec};
 use craft::color_ui::ui::gradient::{ColorStop, GradientStops};
 use craft::draw::ui::gradient::{GradientGroup, GradientItem, GradientMap, GradientMapEditor, GradientMapOutput};
 use craft::imaging::ui::adjust::{
     AdjustDialogCx, AdjustField, AdjustSliders, AdjustWords, BlackWhite, BrightnessContrast, BrightnessContrastEditor, ChannelMixer, ChannelMixerEditor,
     ColorBalance, ColorBalanceEditor, ColorBalanceTone, CurvesPanel, HueSaturation, HueSaturationEditor, Levels, LevelsClip, LevelsPanel, PhotoFilter,
-    PhotoFilterEditor, SelectiveColor, SelectiveColorEditor, ThresholdEditor, ToneChannels, ToneCurves, ToneSpace,
+    PhotoFilterEditor, SelectiveColor, SelectiveColorEditor, ThresholdEditor, ToneChannel, ToneChannels, ToneCurves, ToneSpace,
 };
 use craft::imaging::ui::histogram::{ChannelColor, HistogramData};
 use craft::theme::Srgba;
 use craft::ui::buttons::{IconButton, PopupMark, ToggleButton};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Entry, PopupKind, Props as _, Show as _, ShowContainer as _, Trigger};
-use craft::ui::form::SliderField;
+use craft::ui::contract::{Bind, Entry, FieldLayout, PopupKind, Props as _, Show as _, ShowContainer as _, SideLabel, TooltipSpec, Trigger};
+use craft::ui::form::{Field, FieldGroup, SliderField};
 use craft::ui::layout_components::Row;
 use craft::ui::menu::Menu;
-use craft::ui::runtime::env::{Env, Label, WheelScope, with_env};
+use craft::ui::runtime::env::{Env, Label, UnitKind, WheelScope, with_env};
 use craft::ui::runtime::requests::ColorRequest;
+use craft::ui::style::DataChannel;
+use craft::ui::text::NumberField;
+use craft::ui::value_drag::Slider;
 use egui::Ui;
-use photocraft_doc::LayerId;
+use photocraft_doc::{LayerId, SampleType};
 use photocraft_engine::adjust_params::HUE_RANGES;
 use photocraft_engine::presets::gradients::StopColor;
 use serde::{Deserialize, Serialize};
@@ -47,10 +50,11 @@ pub mod values;
 #[cfg(test)]
 mod curves_preset_menu_tests;
 
-pub(crate) use session::PropertiesAdjust;
+pub(crate) use session::{PropertiesAdjust, layer_key};
 pub use session::{layer_editor, layer_reset};
 
-/// Kinds edited here (Color Lookup has its own editor in `adjust_ui`; Invert has none).
+/// Kinds with an Image › Adjustments dialog edited here (Color Lookup has its own editor in `adjust_ui`; Invert has
+/// none). Grain, a layer only, is edited here in the Properties panel alone.
 pub const KINDS: [&str; 14] = [
     "brightnessContrast",
     "levels",
@@ -117,6 +121,11 @@ pub enum AdjustValue {
     /// Posterize: Levels.
     Posterize {
         /// The one row.
+        values: Vec<f64>,
+    },
+    /// Grain: Amount, Size and Roughness ([`values::GRAIN_KEYS`]).
+    Grain {
+        /// The three rows.
         values: Vec<f64>,
     },
     /// Hue/Saturation.
@@ -259,6 +268,12 @@ pub struct EditorSetup {
     /// The Vibrance Properties' White balance button (#18838): whether its eyedropper is armed; `None` greys the
     /// button (a document where Temperature and Tint do nothing). The Image › Adjustments dialog has no button.
     pub white_balance: Option<bool>,
+    /// The top of the Curves Input and Output fields' scale when it is not 0..=255 (#4657): 32768 in a 16-bit
+    /// document ([`curve_field_levels`]).
+    pub curve_field_levels: Option<u32>,
+    /// The document's bit depth: Levels' Auto follows the default algorithm only at 8 bits, where #25741 measured it
+    /// ([`levels_auto_composite`]).
+    pub depth: SampleType,
 }
 
 impl Default for EditorSetup {
@@ -274,6 +289,8 @@ impl Default for EditorSetup {
             reported_clipping: Arc::new(std::sync::Mutex::new(None)),
             curves_current: None,
             white_balance: None,
+            curve_field_levels: None,
+            depth: SampleType::U8,
         }
     }
 }
@@ -338,8 +355,117 @@ fn curves_preset_menu(ui: &mut Ui, setup: &EditorSetup) -> Option<CurvesPresetAs
     picked
 }
 
+/// The top of the Curves Input and Output fields' scale in a document of `depth` (#4657): a 16-bit document reads its
+/// own 0..=32768 levels; 8-bit and 32-bit documents keep 0..=255.
+pub fn curve_field_levels(depth: SampleType) -> Option<u32> {
+    (depth == SampleType::U16).then_some(32768)
+}
+
+/// Levels' Auto for the composite of an 8-bit RGB document (#25741): the black input, gamma and white input the
+/// default algorithm finds from the red, green and blue histograms, written over a row whose outputs stay. `None` for
+/// any other shown channel (a channel row, grey, CMYK, Lab, an isolated channel) and for 16-bit and 32-bit documents,
+/// which the issue did not measure: those keep the panel's own Auto.
+fn levels_auto_composite(setup: &EditorSetup, shown: usize) -> Option<impl Fn(Levels) -> Levels + Copy> {
+    let channels = setup.channels.as_slice();
+    if setup.depth != SampleType::U8 || !matches!(channels.get(shown), Some(ToneChannel::Composite(ToneSpace::Rgb))) {
+        return None;
+    }
+    let of = |wanted: ToneChannel| channels.iter().position(|channel| *channel == wanted).and_then(|at| setup.histograms.get(at)).copied();
+    let found = photocraft_algo::tone::auto_levels::brightness_contrast(&[of(ToneChannel::Red)?, of(ToneChannel::Green)?, of(ToneChannel::Blue)?]);
+    // The editor's rows count in levels 0..=255, like the analysis.
+    Some(move |mut row: Levels| {
+        (row.in_black, row.gamma, row.in_white) = (f64::from(found.in_black), f64::from(found.gamma), f64::from(found.in_white));
+        row
+    })
+}
+
+/// The panel's events with `row` over channel `shown` of what its Auto `Set` sets. The value before stays the one
+/// the panel reported: the rows the document held.
+fn levels_auto_events(events: EditEvents<Vec<Levels>>, shown: usize, row: impl Fn(Levels) -> Levels) -> EditEvents<Vec<Levels>> {
+    events
+        .into_iter()
+        .map(|event| match event {
+            EditEvent::Set { before, mut after, label, doc_key, .. } if label.as_ref() == "Auto" => {
+                if let Some(levels) = after.get_mut(shown) {
+                    *levels = row(*levels);
+                }
+                EditEvent::set(before, after, label, doc_key)
+            }
+            event => event,
+        })
+        .collect()
+}
+
 fn reset_legacy_toggle(value: BrightnessContrast, previous_legacy: bool, reset: bool) -> BrightnessContrast {
     if reset && value.legacy != previous_legacy { BrightnessContrast::new(0.0, 0.0, value.legacy) } else { value }
+}
+
+/// Grain uses whole values and locks the Size and Roughness rows while Amount is zero.
+fn grain(ui: &mut Ui, values: &mut [f64]) -> AdjustOut {
+    const RANGE: std::ops::RangeInclusive<f64> = 0.0..=100.0;
+    let (amount, size, roughness) = photocraft_doc::adjust::GRAIN_DEFAULTS;
+    let rows = [(tl!("Amount"), amount), (tl!("Size"), size), (tl!("Roughness"), roughness)];
+    let codec = NumberCodec::new(Env::of(ui).units().reader(Some(UnitKind::Percent)), 0);
+    let tooltip = TooltipSpec::new(tl!("Minimum: 0, Maximum: 100"));
+    let mut events = EditEvents::new();
+
+    with_env(
+        ui,
+        |scope| scope.wheel = Some(WheelScope::Plain),
+        |ui| {
+            FieldGroup::new(tl!("Grain")).show(ui, |ui, _| {
+                for (index, ((label, default), key)) in rows.into_iter().zip(values::GRAIN_KEYS).enumerate() {
+                    let Some(&value) = values.get(index) else { break };
+                    let enabled = index == 0 || values[0] > 0.0;
+                    let field =
+                        Field::new(label).id_salt(key).side(SideLabel::new().layout(FieldLayout::Line).scrub(true)).enabled(enabled).show(ui, |ui, _| {
+                            NumberField::named(label, Bind::given(value as f32).reset(default))
+                                .range(RANGE)
+                                .step(1.0)
+                                .commit_decimals(0)
+                                .codec(codec.clone())
+                                .explicit_plus()
+                                .scrub_by_label()
+                                .enabled(enabled)
+                                .tooltip(tooltip.clone())
+                                .show(ui)
+                                .edit
+                                .events
+                        });
+                    if enabled && let Some(field) = field.inner {
+                        grain_row_events(values, index, field.map(f64::from), &mut events);
+                    }
+                    let slider = Slider::new(Bind::given(values[index]).reset(f64::from(default)), RANGE)
+                        .id_salt((key, "slider"))
+                        .label(label)
+                        .step(1.0)
+                        .pointer_model_step(1.0)
+                        .enabled(enabled)
+                        .tooltip(tooltip.clone())
+                        .show(ui);
+                    if enabled {
+                        grain_row_events(values, index, slider.events, &mut events);
+                    }
+                }
+            });
+        },
+    );
+    lifted(events, |values| AdjustValue::Grain { values })
+}
+
+/// Properties commits the whole adjustment, so carry the other rows through each scalar event.
+fn grain_row_events(values: &mut [f64], index: usize, row: EditEvents<f64>, events: &mut EditEvents<Vec<f64>>) {
+    for event in row {
+        let event = event.map(|value| {
+            let mut next = values.to_vec();
+            next[index] = value;
+            next
+        });
+        if let Some(landed) = event.landed() {
+            values.copy_from_slice(landed);
+        }
+        events.push(event);
+    }
 }
 
 /// Shows the editor of `kind` over `value` for one pass.
@@ -354,7 +480,7 @@ fn show(kind: &str, setup: &EditorSetup, ui: &mut Ui, value: &mut AdjustValue, c
             lifted(out.events.map(|value| reset_legacy_toggle(value, legacy, reset)), |value| AdjustValue::BrightnessContrast { value })
         }
         ("levels", AdjustValue::Levels { levels }) => {
-            let mut panel = LevelsPanel::new("Levels", Bind::bound(levels), setup.channels.clone())
+            let mut panel = LevelsPanel::new("Levels", Bind::bound(&mut *levels), setup.channels.clone())
                 .histograms(&setup.histograms)
                 .pickers(Bind::bound(&mut *cx.picker))
                 .channel(Bind::bound(&mut *cx.channel))
@@ -380,7 +506,17 @@ fn show(kind: &str, setup: &EditorSetup, ui: &mut Ui, value: &mut AdjustValue, c
             if changed != Some(false) {
                 *cx.clipping = out.clipping;
             }
-            lifted(out.edit, |levels| AdjustValue::Levels { levels })
+            // Auto on the RGB composite is the default algorithm (#25741), not the panel's 0.1 % clip.
+            let auto = out.edit.iter().any(|event| matches!(event, EditEvent::Set { label, .. } if label.as_ref() == "Auto"));
+            let composite = auto.then(|| levels_auto_composite(setup, out.channel)).flatten();
+            if let (Some(row), Some(shown)) = (composite, levels.get_mut(out.channel)) {
+                *shown = row(*shown);
+            }
+            let edit = match composite {
+                Some(row) => levels_auto_events(out.edit, out.channel, row),
+                None => out.edit,
+            };
+            lifted(edit, |levels| AdjustValue::Levels { levels })
         }
         ("curves", AdjustValue::Curves { curves }) => {
             // The Preset gear at the top of the dialog, where the reference puts it right of the
@@ -403,6 +539,9 @@ fn show(kind: &str, setup: &EditorSetup, ui: &mut Ui, value: &mut AdjustValue, c
             }
             if setup.pickers_unavailable {
                 panel = panel.pickers_unavailable();
+            }
+            if let Some(top) = setup.curve_field_levels {
+                panel = panel.field_levels(top);
             }
             let out = panel.show(ui);
             let mut edit = out.edit.map(|curves| AdjustValue::Curves { curves });
@@ -465,6 +604,7 @@ fn show(kind: &str, setup: &EditorSetup, ui: &mut Ui, value: &mut AdjustValue, c
             let out = AdjustSliders::new("Posterize", &fields, Bind::bound(values)).context(context).show(ui);
             lifted(out.events, |values| AdjustValue::Posterize { values })
         }
+        ("grain", AdjustValue::Grain { values }) => grain(ui, values),
         ("hueSaturation", AdjustValue::HueSaturation { value }) => {
             let out = HueSaturationEditor::new("Hue/Saturation", Bind::bound(value)).adjusted(&values::hue_saturation_adjusted).context(context).show(ui);
             lifted(out.edit.events, |value| AdjustValue::HueSaturation { value })
@@ -499,7 +639,7 @@ fn show(kind: &str, setup: &EditorSetup, ui: &mut Ui, value: &mut AdjustValue, c
             lifted(out.events, |value| AdjustValue::ChannelMixer { value })
         }
         ("threshold", AdjustValue::Threshold { level }) => {
-            let data = setup.histograms.first().map(|counts| HistogramData::tone(&counts[..], ChannelColor::Neutral));
+            let data = setup.histograms.first().map(|counts| HistogramData::tone(&counts[..], ChannelColor::Channel(DataChannel::Luma)));
             let mut editor = ThresholdEditor::new("Threshold", Bind::bound(level)).context(context);
             if let Some(data) = &data {
                 editor = editor.histogram(data);
@@ -730,6 +870,9 @@ mod ui_tests;
 
 #[cfg(test)]
 mod curve_point_keys_tests;
+
+#[cfg(test)]
+mod curve_field_levels_tests;
 
 #[cfg(test)]
 mod hue_saturation_reset_tests;

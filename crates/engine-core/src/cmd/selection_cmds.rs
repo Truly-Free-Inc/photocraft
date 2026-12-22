@@ -19,6 +19,8 @@ mod color_range_performance;
 #[cfg(test)]
 mod color_range_window_tests;
 #[cfg(test)]
+mod expand_history_name_tests;
+#[cfg(test)]
 mod wand_color_mode_tests;
 #[cfg(test)]
 mod wand_group_target_tests;
@@ -286,6 +288,15 @@ fn group_target(s: &Session) -> bool {
 fn magic_wand(s: &mut Session, p: &Value) -> Result<Value> {
     let (x, y) = (f(p, "x", 0.0).floor() as i32, f(p, "y", 0.0).floor() as i32);
     let size = wand_sample_size(p)?;
+    // A new selection from a point beside the document selects nothing and records "Deselect", also when nothing was
+    // selected before (#12572).
+    if mode(p) == SelectionMode::Replace && s.active().is_some_and(|st| !st.doc.bounds().contains(x, y)) {
+        s.edit("Deselect", |doc, _| {
+            doc.selection = None;
+            Ok(())
+        })?;
+        return Ok(json!({ "selected": false }));
+    }
     let all_layers = b(p, "sampleAllLayers", false);
     // What the Tolerance is measured on: a mask or alpha plane shown as the picture, else the
     // document's own channels where the reference measures them there (#11785), else the 8-bit
@@ -694,9 +705,10 @@ fn modify(s: &mut Session, p: &Value, op: &str) -> Result<Value> {
     };
     let out = if pad == 0 { out } else { crop_mask(&out, pw, pad, w, h) };
     let label = match op {
-        "expand" => "Expand Selection",
+        "expand" => "Expand",
         "contract" => "Contract Selection",
-        "border" => "Border Selection",
+        // The reference names the step "Border"; "Border Selection" is the dialog title only (#26943).
+        "border" => "Border",
         "smooth" => "Smooth Selection",
         _ => "Feather Selection",
     };
@@ -1020,7 +1032,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "select.magicWand",
             "Magic Wand",
             [],
-            r##"{"x":px,"y":px,"tolerance":0..255=32,"contiguous":bool=true,"antiAlias":bool=true,"sampleAllLayers":bool=false,"sampleSize":1|3|5|11|31|51|101=1,"mode":"replace|add|subtract|intersect"="replace"} (samples the visible alpha, Quick Mask, or layer mask when that is the picture; an 8-bit Lab or CMYK document with sampleAllLayers off measures it on the active layer's own stored channels: Lightness/a/b, or the four inks with the largest difference counting; sampleAllLayers samples the RGB composite; a top-level group target that holds layers and no nested group, with sampleAllLayers false and no alpha, Quick Mask or layer mask shown as the picture, is refused, and the selection and history stay as they are (an empty or nested group still selects, not measured); sampleSize 1 is Point Sample, else the side of the averaged square)"##,
+            r##"{"x":px,"y":px,"tolerance":0..255=32,"contiguous":bool=true,"antiAlias":bool=true,"sampleAllLayers":bool=false,"sampleSize":1|3|5|11|31|51|101=1,"mode":"replace|add|subtract|intersect"="replace"} (samples the visible alpha, Quick Mask, or layer mask when that is the picture; an 8-bit Lab or CMYK document with sampleAllLayers off measures it on the active layer's own stored channels: Lightness/a/b, or the four inks with the largest difference counting; sampleAllLayers samples the RGB composite; a top-level group target that holds layers and no nested group, with sampleAllLayers false and no alpha, Quick Mask or layer mask shown as the picture, is refused, and the selection and history stay as they are (an empty or nested group still selects, not measured); sampleSize 1 is Point Sample, else the side of the averaged square; with mode replace a point outside the document is not sampled, so it is not refused on a group target either: it selects nothing and records a Deselect step)"##,
             has_doc,
             magic_wand
         ),
@@ -1079,3 +1091,6 @@ mod wand_rgb_channel_tests;
 #[cfg(test)]
 #[path = "polygon_lasso_off_canvas_selection_tests.rs"]
 mod polygon_lasso_off_canvas_selection_tests;
+
+#[cfg(test)]
+mod border_history_name_tests;

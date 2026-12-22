@@ -80,6 +80,8 @@ mod layers_pixels_after_mask_tests;
 pub(crate) mod layers_tree;
 pub(super) mod mask_props_ui;
 pub mod mask_thumbs_ui;
+#[cfg(test)]
+mod narrow_options_bar_icons_tests;
 mod navigator;
 pub(crate) mod options_bar;
 pub(super) mod panel_docking;
@@ -145,12 +147,82 @@ pub(crate) fn blend_shortcut(m: BlendMode) -> Option<BlendShortcut> {
     })
 }
 
-/// The entry of blend mode `m` under the app's `key`, for every blend list the framework builds.
+/// The entry of blend mode `m` under the app's `key`, for every blend list the framework builds, with the glyph of
+/// its group before the label (#18374). A mode without a PSD equivalent is a layer's own extra mode, which every list
+/// puts after Luminosity: it heads a group of its own, so the modes between two separators keep sharing one glyph.
 pub(crate) fn blend_entry<K>(key: K, m: BlendMode) -> BlendKeyEntry<K> {
-    match blend_shortcut(m) {
+    let entry = match blend_shortcut(m) {
         Some(s) => BlendKeyEntry::new(key, s),
         None => BlendKeyEntry::unlettered(key),
+    };
+    let entry = entry.icon(blend_glyph(m));
+    if m.has_psd_equivalent() { entry } else { entry.heads_group() }
+}
+
+/// The painting modes Behind and Clear, which sit in the Normal group of a tool's or Fill's list: its glyph (#18374).
+pub(crate) fn painting_mode_entry<K>(key: K, behind: bool) -> BlendKeyEntry<K> {
+    let entry = if behind { BlendKeyEntry::behind(key) } else { BlendKeyEntry::clear(key) };
+    entry.icon(blend_glyph(BlendMode::Normal))
+}
+
+/// The groups the blend lists separate, one glyph each (#18374): the glyph shows before every mode in the lists and
+/// before a blended layer's mode on its Layers row, so a mode's kind reads at a glance. Six glyphs stay apart at row
+/// size where one per mode would not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum BlendGroup {
+    Normal,
+    Darken,
+    Lighten,
+    Contrast,
+    Inversion,
+    Component,
+}
+
+impl BlendGroup {
+    /// The group of mode `m`: the separator-bounded group of the layer menu, and for the modes without a PSD
+    /// equivalent the group whose effect they share (the burn variant darkens; the dodge variant, Reflect and Glow
+    /// lighten; Negation and Xor invert).
+    pub(crate) fn of(m: BlendMode) -> Self {
+        use BlendMode as M;
+        match m {
+            M::PassThrough | M::Normal | M::Dissolve => Self::Normal,
+            M::Darken | M::Multiply | M::ColorBurn | M::LinearBurn | M::DarkerColor | M::PaintNetColorBurn => Self::Darken,
+            M::Lighten | M::Screen | M::ColorDodge | M::LinearDodge | M::LighterColor | M::PaintNetColorDodge | M::Reflect | M::Glow => Self::Lighten,
+            M::Overlay | M::SoftLight | M::HardLight | M::VividLight | M::LinearLight | M::PinLight | M::HardMix => Self::Contrast,
+            M::Difference | M::Exclusion | M::Subtract | M::Divide | M::Negation | M::Xor => Self::Inversion,
+            M::Hue | M::Saturation | M::Color | M::Luminosity => Self::Component,
+        }
     }
+
+    /// The group's glyph, from the app's icon set.
+    pub(crate) fn icon(self) -> craft::behavior::IconId {
+        craft::behavior::IconId::new(match self {
+            Self::Normal => "blend-normal",
+            Self::Darken => "blend-darken",
+            Self::Lighten => "blend-lighten",
+            Self::Contrast => "blend-contrast",
+            Self::Inversion => "blend-inversion",
+            Self::Component => "blend-component",
+        })
+    }
+
+    /// The glyph's name for a screen reader and its tooltip, translated.
+    pub(crate) fn name(self) -> String {
+        match self {
+            Self::Normal => tl!("Normal modes"),
+            Self::Darken => tl!("Darken modes"),
+            Self::Lighten => tl!("Lighten modes"),
+            Self::Contrast => tl!("Contrast modes"),
+            Self::Inversion => tl!("Inversion modes"),
+            Self::Component => tl!("Component modes"),
+        }
+        .to_string()
+    }
+}
+
+/// The glyph of blend mode `m`'s group.
+pub(crate) fn blend_glyph(m: BlendMode) -> craft::behavior::IconId {
+    BlendGroup::of(m).icon()
 }
 
 #[cfg(test)]
@@ -167,6 +239,11 @@ mod unsupported_marker_tests;
 
 #[cfg(test)]
 mod adjustment_row_glyph_tests;
+#[cfg(test)]
+mod layers_footer_new_layer_tests;
+
+#[cfg(test)]
+mod blend_group_glyph_tests;
 
 #[cfg(test)]
 mod swatch_type_tests {
@@ -220,6 +297,9 @@ mod mask_properties_tests;
 
 #[cfg(test)]
 mod color_lookup_layer_props_tests;
+
+#[cfg(test)]
+mod color_lookup_layer_order_captions_tests;
 
 #[cfg(test)]
 mod properties_transform_session_edit_tests;

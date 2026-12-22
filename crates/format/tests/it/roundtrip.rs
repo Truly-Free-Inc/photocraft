@@ -503,13 +503,24 @@ zip_cases! {
 
 #[test]
 fn directory_bundle_roundtrip_all_modes() {
-    // The directory bundle runs the zip save's `prepare` and object encoding and differs only in the container, which
-    // does not depend on mode or depth: every mode x depth is `zip_cases!` above (#15652).
+    // Every mode and depth uses the rich fixture in the ZIP cases above (#15652).
+    // Use synthetic samples here to exercise the directory manifest and both object stores.
     for (mode, depth) in [(ColorMode::Rgb, SampleType::U8), (ColorMode::Lab, SampleType::F32)] {
-        let doc = rich_doc(mode, depth);
+        let mut doc = Document::new("Directory round trip", photocraft_doc::Size::new(12, 8), mode, depth);
+        doc.icc_profile = Some(blob(1, 500));
+        let mut paint = Layer::raster("Paint", doc.pixel_format());
+        let pixels = paint.surface_mut().unwrap();
+        pixels.write_pixel(2, 3, &[0.25, 0.5, 0.75, 1.0]);
+        pixels.write_pixel(-1, 3, &[1.0, 0.25, 0.5, 0.5]);
+        let mut mask = photocraft_doc::LayerMask::hide_all();
+        mask.surface.write_pixel(2, 3, &[0.5]);
+        paint.mask = Some(mask);
+        doc.layers.push(paint);
+
         let dir = temp_dir("dir");
-        PcraftWriter::new().save_dir(&doc, &dir, &SaveOptions::default()).unwrap();
+        let saved = PcraftWriter::new().save_dir(&doc, &dir, &SaveOptions::default()).unwrap();
         assert!(dir.join("manifest.json").is_file());
+        assert!(saved.tiles_written > 1 && saved.blobs_written > 0, "{mode:?} {depth:?}: directory objects were written");
         assert_eq!(load_path(&dir).unwrap(), doc, "{mode:?} {depth:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -662,7 +673,9 @@ fn text_pixel_origin_survives_native_save_and_legacy_absence() {
     let mut pixels = photocraft_raster::Surface::new(doc.pixel_format());
     pixels.write_pixel(0, 0, &[0.4, 0.1, 0.6, 1.0]);
     for origin in [Some(true), Some(false), None] {
-        let t = TextLayer { text: "X".into(), cache: Some(pixels.clone()), cache_from_file: origin, ..Default::default() };
+        // With a paragraph run: a layer without any is marked on load (see below).
+        let paragraphs = vec![photocraft_doc::text::ParagraphRun { len: 1, style: ParagraphStyle::default() }];
+        let t = TextLayer { text: "X".into(), cache: Some(pixels.clone()), cache_from_file: origin, paragraphs, ..Default::default() };
         doc.layers.push(Layer::new("Type", LayerContent::Text(t)));
     }
 
@@ -719,26 +732,30 @@ fn zip_incremental_only_new_tiles() {
 
 #[test]
 fn directory_incremental_and_gc() {
-    let mut doc = rich_doc(ColorMode::Rgb, SampleType::U8);
+    let mut doc = Document::new("Incremental save", photocraft_geom::Size::new(8, 8), ColorMode::Rgb, SampleType::U8);
+    let mut kept = Layer::raster("Keep", doc.pixel_format());
+    kept.surface_mut().unwrap().write_pixel(2, 2, &[1.0, 0.0, 0.0, 1.0]);
+    let mut removed = Layer::raster("Remove", doc.pixel_format());
+    removed.surface_mut().unwrap().write_pixel(2, 2, &[0.0, 1.0, 0.0, 1.0]);
+    let obsolete = removed.id;
+    doc.layers.extend([kept, removed]);
+
     let dir = temp_dir("gc");
     let mut w = PcraftWriter::new();
     let s1 = w.save_dir(&doc, &dir, &SaveOptions::default()).unwrap();
-    assert_eq!(s1.tiles_written, s1.tiles_total);
+    assert_eq!((s1.tiles_written, s1.tiles_total), (2, 2));
     let s2_same_writer = w.save_dir(&doc, &dir, &SaveOptions::default()).unwrap();
-    assert_eq!(s2_same_writer.tiles_written, 0);
-    assert_eq!(s2_same_writer.tiles_reused, s2_same_writer.tiles_total);
+    assert_eq!((s2_same_writer.tiles_written, s2_same_writer.tiles_reused), (0, 2));
     // A fresh writer still skips files already on disk.
     let s2 = PcraftWriter::new().save_dir(&doc, &dir, &SaveOptions::default()).unwrap();
-    assert_eq!(s2.tiles_written, 0);
-    assert_eq!(s2.objects_removed, 0);
-    // Delete a layer: its unique tiles get garbage-collected.
-    let paint = doc.layers[1].id;
-    doc.remove(paint);
+    assert_eq!((s2.tiles_written, s2.tiles_reused, s2.objects_removed), (0, 2, 0));
+    // Delete a layer: its unique tile is collected and the other is reused.
+    doc.remove(obsolete);
     let s3 = w.save_dir(&doc, &dir, &SaveOptions::default()).unwrap();
-    assert!(s3.objects_removed > 0, "{s3:?}");
+    assert_eq!((s3.tiles_written, s3.tiles_reused, s3.objects_removed), (0, 1, 1));
     assert_eq!(load_path(&dir).unwrap(), doc);
     let files = std::fs::read_dir(dir.join("tiles")).unwrap().count();
-    assert_eq!(files, s3.tiles_total);
+    assert_eq!(files, 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -836,8 +853,14 @@ fn directory_save_rejects_manifest_symlink_without_overwriting_target() {
 
     assert!(PcraftWriter::new().save_dir(&doc, &dir, &SaveOptions::default()).is_err());
     assert_eq!(std::fs::read(&external_manifest).unwrap(), b"keep manifest");
-    // Refused before any object is written: `tiles/` is missing or empty.
-    assert_eq!(std::fs::read_dir(dir.join("tiles")).map_or(0, |entries| entries.count()), 0);
+    // Refused before any object is written: `tiles/` is missing or empty. Only a missing
+    // directory counts as empty; any other read error (permission, not a directory) fails.
+    let objects = match std::fs::read_dir(dir.join("tiles")) {
+        Ok(entries) => entries.count(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => panic!("reading tiles/ failed: {e}"),
+    };
+    assert_eq!(objects, 0);
 
     std::fs::remove_dir_all(dir).unwrap();
     std::fs::remove_dir_all(outside).unwrap();
@@ -1700,4 +1723,59 @@ fn effects_saved_in_add_order_open_in_canonical_order() {
     let state = comp.states.first().unwrap().appearance.as_ref().unwrap();
     assert!(ranks(&state.effects.items).is_sorted(), "{:?}", state.effects.items);
     assert!(matches!(state.effects.items.last(), Some(Effect::DropShadow(_))));
+}
+
+/// A paragraph saved by a build from before `every_line_composer` existed has no value stored:
+/// the loaded layer marks it, so opening the document can take the composer from the layer's
+/// kept PSD data. A value that is stored is not marked.
+#[test]
+fn a_paragraph_without_a_stored_composer_is_marked_on_load() {
+    use photocraft_doc::text::ParagraphRun;
+    let mut doc = Document::new("composer", photocraft_doc::Size::new(2, 1), ColorMode::Rgb, SampleType::U8);
+    let text = TextLayer {
+        text: "Hello".into(),
+        paragraphs: vec![ParagraphRun { len: 5, style: ParagraphStyle::default() }],
+        psd_raw: Some(std::sync::Arc::new(vec![1, 2, 3])),
+        ..Default::default()
+    };
+    doc.layers.push(Layer::new("Type", LayerContent::Text(text)));
+    let marks = |d: &Document| match &d.layers.last().unwrap().content {
+        LayerContent::Text(t) => t.composer_unstored.clone(),
+        _ => panic!("text layer must roundtrip"),
+    };
+
+    let bytes = save_to_bytes(&doc, &SaveOptions::default()).unwrap();
+    assert_eq!(load_from_bytes(&bytes).unwrap(), doc);
+    assert!(marks(&load_from_bytes(&bytes).unwrap()).is_empty(), "a stored value is not marked");
+
+    let older = edit_import_manifest(&bytes, |m| {
+        let styles = m["document"]["layers"][0]["content"]["paragraphs"].as_array_mut().unwrap();
+        for p in styles {
+            assert!(p["style"].as_object_mut().unwrap().remove("every_line_composer").is_some(), "the writer names the member");
+        }
+    });
+    assert_eq!(marks(&load_from_bytes(&older).unwrap()), [true]);
+
+    // Saved again without being opened in a session (a file conversion), the paragraph stays
+    // without a stored composer instead of taking the default.
+    let resaved = save_to_bytes(&load_from_bytes(&older).unwrap(), &SaveOptions::default()).unwrap();
+    assert_eq!(marks(&load_from_bytes(&resaved).unwrap()), [true], "a resave stored the default composer");
+}
+
+/// Text saved with no paragraph runs (an earlier build) is laid out with the default paragraph
+/// style, so the loaded layer marks the implied paragraph for opening to resolve.
+#[test]
+fn text_without_paragraph_runs_is_marked_on_load() {
+    let mut doc = Document::new("composer", photocraft_doc::Size::new(2, 1), ColorMode::Rgb, SampleType::U8);
+    doc.layers.push(Layer::new("Type", LayerContent::Text(TextLayer { text: "Hello".into(), ..Default::default() })));
+    let empty = Layer::new("Empty", LayerContent::Text(TextLayer::default()));
+    doc.layers.push(empty);
+    let bytes = save_to_bytes(&doc, &SaveOptions::default()).unwrap();
+    let loaded = load_from_bytes(&bytes).unwrap();
+    let marks = |i: usize| match &loaded.layers[i].content {
+        LayerContent::Text(t) => t.composer_unstored.clone(),
+        _ => panic!("text layer must roundtrip"),
+    };
+    assert_eq!(marks(0), [true]);
+    assert!(marks(1).is_empty(), "a layer without text has no paragraph to mark");
 }

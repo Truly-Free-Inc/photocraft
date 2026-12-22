@@ -42,7 +42,7 @@ pub mod selection_brush_preview;
 pub mod selection_task_bar;
 pub mod shape_controls;
 pub(super) mod shape_gradient_ui;
-pub(super) mod shape_options;
+pub(crate) mod shape_options;
 pub(super) mod shape_paint_ui;
 pub mod shape_stroke_ui;
 pub mod shape_task_bar;
@@ -152,3 +152,5 @@ mod object_selection_not_found_tests;
 mod options_bar_field_labels_tests;
 #[cfg(test)]
 mod remove_overlay_options_tests;
+#[cfg(test)]
+mod retouch_angle_scrub_icon_tests;
