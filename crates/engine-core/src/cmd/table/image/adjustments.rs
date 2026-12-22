@@ -39,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
         (
             "colorBalance",
             "Color Balance…",
-            r##"{"shadows":json,"midtones":json,"highlights":json,"preserveLuminosity":bool=true} (each tone [cyan-red, magenta-green, yellow-blue] in -100..100)"##,
+            r##"{"shadows":json,"midtones":json,"highlights":json,"preserveLuminosity":bool=true} (each tone [cyan-red, magenta-green, yellow-blue] in -100..100; new layers default Preserve Luminosity to the last session choice)"##,
         ),
         (
             "blackWhite",
@@ -327,6 +327,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 } else {
                     adj
                 };
+                // Only an explicit, successful Color Balance operation changes the shared choice. Dialogs
+                // send this checkbox even when all tones are neutral.
+                let color_balance_choice = if kind == "colorBalance" { p.get("preserveLuminosity").and_then(Value::as_bool) } else { None };
                 // A neutral Color Balance on a pixel layer leaves History and Redo alone.
                 // Action playback and isolated targets keep their ordinary edit path.
                 if matches!(&adj, photocraft_doc::Adjustment::ColorBalance { shadows, midtones, highlights, .. }
@@ -339,6 +342,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     let doc = &s.active().ok_or(crate::EngineError::NoDocument)?.doc;
                     crate::cmd::check_pixels_unlocked(doc, id)?;
                     if matches!(doc.layer(id).map(|layer| &layer.content), Some(photocraft_doc::LayerContent::Raster(_))) {
+                        if let Some(choice) = color_balance_choice {
+                            s.edit_state.color_balance_preserve_luminosity = Some(choice);
+                        }
                         return Ok(Value::Null);
                     }
                 }
@@ -353,18 +359,23 @@ pub fn specs() -> Vec<CommandSpec> {
                 // A smart object records the adjustment as a smart filter (Photoshop), which
                 // re-runs from the source instead of baking into a copy of the pixels.
                 // The filter takes the layer name ("Color and vibrance"), while pixels keep "Vibrance".
-                if crate::adjust_cmds::adjust_as_smart_filter(s, &kind, adj.layer_label(), recorded.as_ref().unwrap_or(p))? {
-                    return Ok(crate::adjust_params::with_warnings(Value::Null, warnings));
-                }
                 let label = adj.label().to_string();
-                Ok(crate::adjust_params::with_warnings(destructive_adjust(s, &label, adj, p)?, warnings))
+                let result = if crate::adjust_cmds::adjust_as_smart_filter(s, &kind, adj.layer_label(), recorded.as_ref().unwrap_or(p))? {
+                    Value::Null
+                } else {
+                    destructive_adjust(s, &label, adj, p)?
+                };
+                if let Some(choice) = color_balance_choice {
+                    s.edit_state.color_balance_preserve_luminosity = Some(choice);
+                }
+                Ok(crate::adjust_params::with_warnings(result, warnings))
             },
             journal: true,
         });
     }
     // RAW Develop as an adjustment layer (#1755): the RAW Develop Filter's settings, kept with the layer. It has no
     // Image › Adjustments twin; the destructive form is `filter.cameraRaw`.
-    const RAW_DEVELOP: &str = r##"{"temperature":-100..100=0,"tint":-100..100=0,"exposure":-5..5=0,"contrast":-100..100=0,"highlights":-100..100=0,"shadows":-100..100=0,"whites":-100..100=0,"blacks":-100..100=0,"texture":-100..100=0,"clarity":-100..100=0,"dehaze":-100..100=0,"vibrance":-100..100=0,"saturation":-100..100=0,"curveHighlights":-100..100=0,"curveLights":-100..100=0,"curveDarks":-100..100=0,"curveShadows":-100..100=0,"curveSplits":[25,50,75],"pointCurve":[[in,out]],"pointCurveRed":[[in,out]],"pointCurveGreen":[[in,out]],"pointCurveBlue":[[in,out]],"hslHue":[8],"hslSat":[8],"hslLum":[8],"gradeShadows":{"hue":deg,"sat":0..100,"lum":-100..100},"gradeMidtones":{},"gradeHighlights":{},"gradeGlobal":{},"gradeBlending":0..100=50,"gradeBalance":-100..100=0,"shadowTint":-100..100=0,"calibrationHue":[red,green,blue] -100..100,"calibrationSat":[red,green,blue] -100..100,"sharpenAmount":0..150=0,"sharpenRadius":0.5..3=1,"sharpenDetail":0..100=25,"sharpenMasking":0..100=0,"noiseLuminance":0..100=0,"noiseLuminanceDetail":0..100=50,"noiseColor":0..100=0,"noiseColorDetail":0..100=50,"grainAmount":0..100=0,"grainSize":0..100=25,"grainRoughness":0..100=50,"vignetteAmount":-100..100=0,"vignetteMidpoint":0..100=50,"vignetteRoundness":-100..100=0,"vignetteFeather":0..100=50,"vignetteHighlights":0..100=0,"vignetteStyle":"highlightPriority|colorPriority|paintOverlay"} (the RAW Develop Filter's settings; Dehaze, Shadows, Highlights, Whites, Blacks, Texture, Clarity, Sharpening and Noise Reduction are kept but not applied yet, and the result warns)"##;
+    const RAW_DEVELOP: &str = r##"{"temperature":-100..100=0,"tint":-100..100=0,"exposure":-5..5=0,"contrast":-100..100=0,"highlights":-100..100=0,"shadows":-100..100=0,"whites":-100..100=0,"blacks":-100..100=0,"texture":-100..100=0,"clarity":-100..100=0,"dehaze":-100..100=0,"vibrance":-100..100=0,"saturation":-100..100=0,"curveHighlights":-100..100=0,"curveLights":-100..100=0,"curveDarks":-100..100=0,"curveShadows":-100..100=0,"curveSplits":[25,50,75],"pointCurve":[[in,out]],"pointCurveRed":[[in,out]],"pointCurveGreen":[[in,out]],"pointCurveBlue":[[in,out]],"hslHue":[8] -100..100,"hslSat":[8] -100..100,"hslLum":[8] -100..100,"gradeShadows":{"hue":deg,"sat":0..100,"lum":-100..100},"gradeMidtones":{},"gradeHighlights":{},"gradeGlobal":{},"gradeBlending":0..100=50,"gradeBalance":-100..100=0,"shadowTint":-100..100=0,"calibrationHue":[red,green,blue] -100..100,"calibrationSat":[red,green,blue] -100..100,"sharpenAmount":0..150=0,"sharpenRadius":0.5..3=1,"sharpenDetail":0..100=25,"sharpenMasking":0..100=0,"noiseLuminance":0..100=0,"noiseLuminanceDetail":0..100=50,"noiseColor":0..100=0,"noiseColorDetail":0..100=50,"grainAmount":0..100=0,"grainSize":0..100=25,"grainRoughness":0..100=50,"vignetteAmount":-100..100=0,"vignetteMidpoint":0..100=50,"vignetteRoundness":-100..100=0,"vignetteFeather":0..100=50,"vignetteHighlights":0..100=0,"vignetteStyle":"highlightPriority|colorPriority|paintOverlay"} (the RAW Develop Filter's settings; Dehaze, Shadows, Highlights, Whites, Blacks, Texture, Clarity, Sharpening and Noise Reduction are kept but not applied yet, and the result warns)"##;
     v.push(CommandSpec {
         id: "layer.newAdjustmentLayer.rawDevelop",
         label: "RAW Develop…",

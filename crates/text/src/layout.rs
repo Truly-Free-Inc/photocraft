@@ -25,11 +25,13 @@ use skrifa::raw::types::Tag;
 use crate::fonts::FontDb;
 
 mod area;
+mod compose;
 mod lines;
 mod navigate;
 mod paragraphs;
 mod shaping;
 mod style;
+mod type_box;
 mod vertical;
 
 #[cfg(test)]
