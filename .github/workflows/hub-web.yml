@@ -1,0 +1,57 @@
+# The browser build for The Hub's Studio surface (Truly-Free-Inc fork): the same steps as ci.yml's
+# `web` job, run standalone on this branch, with the packaged zip uploaded as an artifact.
+name: hub web build
+
+on:
+  push:
+    branches: [hub-studio-bridge]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hub-web-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web:
+    name: web build and package
+    timeout-minutes: 120
+    runs-on: ubuntu-latest
+    env:
+      TRUNK_VERSION: 0.21.14
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out craft-i18n
+        uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@main
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/rust-cache@main
+        with:
+          cache-version: hub-v1
+          save-if: "true"
+          align-environment: "true"
+      - name: Install trunk
+        uses: storytold/craft-common-actions/actions/install-trunk@main
+        with:
+          trunk-version: ${{ env.TRUNK_VERSION }}
+      - name: Native tests of the web shell
+        run: cargo test -p photocraft-web --locked
+      - name: Build and package the browser release
+        run: packaging/web/package.sh
+      - name: List the zip
+        run: unzip -l dist/release/photocraft-web-*.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: photocraft-web
+          path: dist/release/photocraft-web-*.zip
+          if-no-files-found: error
+          retention-days: 30
